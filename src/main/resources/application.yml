@@ -1,0 +1,43 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: review-parser
+  datasource:
+    url: jdbc:h2:mem:reviews;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+
+parser:
+  # Источник отзывов: публичное API ЛитРес
+  source-base-url: https://api.litres.ru/foundation
+  page-size: 50
+  max-pages: 6
+  # Пул задач (ExecutorService): одна задача = одна книга
+  threads: 3
+  # Сколько обычных потоков (Thread + Runnable) разбирают отзывы одной книги
+  workers-per-book: 3
+  # Сколько одновременных HTTP-запросов к ЛитРес разрешено (Semaphore)
+  max-concurrent-requests: 2
+  request-delay-ms: 150
+  # Фильтрация через parallelStream выполняется в собственном ForkJoinPool
+  filter-parallelism: 4
+  storage-file: data/reviews.jsonl
+  log-file: logs/parser.log
+  scheduler-enabled: true
+  scheduler-period-seconds: 600
+  # Книги, которые собираются сразу после запуска
+  seed-urls:
+    - https://www.litres.ru/book/den-simmons/giperion-125226/
+    - https://www.litres.ru/book/dzhordzh-oruell/1984-129098/
+    - https://www.litres.ru/book/gregori-devid-roberts/shantaram-5815016/

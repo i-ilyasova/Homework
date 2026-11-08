@@ -1,0 +1,8 @@
+parser:
+  storage-file: target/test-data/reviews.jsonl
+  log-file: target/test-logs/parser.log
+  request-delay-ms: 0
+  page-size: 5
+  max-pages: 10
+  scheduler-enabled: false
+  seed-urls: []
