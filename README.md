@@ -5,6 +5,7 @@
 ## Требования
 
 JDK 17 или новее. Maven устанавливать не нужно: в проекте есть Maven Wrapper.
+Для мониторинга нужен Docker (Docker Desktop или аналог) с `docker compose`.
 
 ## Установка и запуск
 
@@ -95,6 +96,38 @@ mvnw.cmd spring-boot:run
 
 ### Служебные
 - `GET /h2-console` — Веб-консоль базы данных H2.
+- `GET /actuator/health` — состояние приложения и базы.
+- `GET /actuator/info` — название приложения и версия Java.
+- `GET /actuator/metrics` — список метрик; конкретная метрика: `/actuator/metrics/http.server.requests`.
+- `GET /actuator/threaddump` — дамп потоков JVM.
+- `GET /actuator/prometheus` — все метрики в формате Prometheus.
+
+## Мониторинг
+
+Метрики собираются через **Micrometer** и отдаются на `/actuator/prometheus`, а **Prometheus** забирает их каждые 5 секунд.
+
+1. Запустите приложение: `./mvnw spring-boot:run`.
+2. Запустите Prometheus:
+```bash
+docker compose up -d
+```
+3. Откройте http://localhost:9090 — цель `review-parser` должна быть в состоянии `UP` (Status → Targets).
+
+Метрики парсинга:
+
+| Метрика в Prometheus | Тип | Что показывает |
+|---|---|---|
+| `parser_book_duration_seconds` | Timer (гистограмма) | время парсинга одной книги, тег `result` |
+| `parser_book_parsed_total` | Counter | число парсингов книг, тег `result`: `success`, `error`, `interrupted` |
+| `parser_reviews_saved_total` | Counter | сколько новых отзывов записано в базу |
+| `parser_reviews_stored` | Gauge | сколько отзывов лежит в базе сейчас |
+
+Примеры запросов:
+- среднее время парсинга книги: `parser_book_duration_seconds_sum / parser_book_duration_seconds_count`
+- p95 времени парсинга: `histogram_quantile(0.95, sum by (le) (rate(parser_book_duration_seconds_bucket[5m])))`
+- ошибочные парсинги за 5 минут: `increase(parser_book_parsed_total{result="error"}[5m])`
+
+Остановить Prometheus: `docker compose down` (с флагом `-v` удалятся и накопленные данные).
 
 ## Разработка
 
@@ -104,6 +137,8 @@ mvnw.cmd spring-boot:run
 - **RestTemplate** — HTTP-запросы к API ЛитРес.
 - **java.util.concurrent** — пул потоков `ThreadPoolExecutor`, планировщик `ScheduledExecutorService`, `ForkJoinPool`, блокирующие очереди, `Semaphore`, `CountDownLatch`, `ReentrantReadWriteLock`.
 - **Jsoup** — очистка HTML в тексте отзывов.
+- **Spring Boot Actuator** и **Micrometer** — метрики приложения.
+- **Prometheus** (в Docker) — сбор и хранение метрик.
 - **JUnit 5** и **MockMvc** — тесты.
 
 ## Цель проекта

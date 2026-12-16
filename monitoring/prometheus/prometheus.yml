@@ -1,0 +1,12 @@
+# Prometheus раз в 5 секунд забирает метрики приложения с /actuator/prometheus
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: review-parser
+    metrics_path: /actuator/prometheus
+    static_configs:
+      # приложение запущено на хосте, а Prometheus — в контейнере
+      # тег application приложение ставит само (management.metrics.tags)
+      - targets: ['host.docker.internal:8080']
