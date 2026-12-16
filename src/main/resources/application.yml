@@ -18,6 +18,38 @@ spring:
       enabled: true
       path: /h2-console
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, metrics, prometheus, threaddump
+  endpoint:
+    health:
+      show-details: always
+  info:
+    env:
+      enabled: true
+    java:
+      enabled: true
+  metrics:
+    # тег application есть у каждой метрики — по нему фильтруем в Prometheus и Grafana
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      # гистограммы нужны, чтобы считать p95/p99 через histogram_quantile в Prometheus
+      percentiles-histogram:
+        parser.book.duration: true
+        http.server.requests: true
+      minimum-expected-value:
+        parser.book.duration: 100ms
+      maximum-expected-value:
+        parser.book.duration: 2m
+
+info:
+  app:
+    name: review-parser
+    description: Многопоточный парсер отзывов ЛитРес (вариант 5)
+
 parser:
   # Источник отзывов: публичное API ЛитРес
   source-base-url: https://api.litres.ru/foundation
