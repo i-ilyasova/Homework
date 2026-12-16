@@ -11,6 +11,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.ArrayList;
 import java.util.List;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -36,6 +37,7 @@ class ParseFlowIntegrationTest {
 
     private static final long BOOK_ID = 777;
     private static final int TOTAL_REVIEWS = 23; // при page-size=5 это 5 страниц
+    private static final long BROKEN_BOOK_ID = 666; // заглушка падает на этой книге
 
     @Autowired
     private MockMvc mockMvc;
@@ -45,9 +47,14 @@ class ParseFlowIntegrationTest {
     private ReviewRepository reviewRepository;
     @Autowired
     private StubSource stubSource;
+    @Autowired
+    private MeterRegistry meterRegistry;
 
     @Test
     void parsesBookSavesToH2AndServesAnswer() throws Exception {
+        double successBefore = parsedCount("success");
+        double savedBefore = savedCount();
+
         mockMvc.perform(post("/api/parse")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\": \"https://www.litres.ru/book/test/kniga-" + BOOK_ID + "/\"}"))
@@ -73,6 +80,25 @@ class ParseFlowIntegrationTest {
         parseService.submit(String.valueOf(BOOK_ID));
         awaitFinished(BOOK_ID);
         assertThat(reviewRepository.findExternalIdsByArtId(BOOK_ID)).hasSize(TOTAL_REVIEWS);
+
+        // два успешных парсинга, в базу попали только 23 новых отзыва
+        assertThat(parsedCount("success") - successBefore).isEqualTo(2);
+        assertThat(savedCount() - savedBefore).isEqualTo(TOTAL_REVIEWS);
+        assertThat(meterRegistry.get("parser.book.duration").tag("result", "success").timer().count())
+                .isGreaterThanOrEqualTo(2);
+        assertThat(meterRegistry.get("parser.reviews.stored").gauge().value())
+                .isEqualTo(reviewRepository.count());
+    }
+
+    @Test
+    void countsFailedParsing() throws Exception {
+        double errorsBefore = parsedCount("error");
+
+        parseService.submit(String.valueOf(BROKEN_BOOK_ID));
+        awaitFinished(BROKEN_BOOK_ID);
+
+        assertThat(parsedCount("error") - errorsBefore).isEqualTo(1);
+        assertThat(reviewRepository.findExternalIdsByArtId(BROKEN_BOOK_ID)).isEmpty();
     }
 
     @Test
@@ -107,6 +133,14 @@ class ParseFlowIntegrationTest {
         assertThat(parseService.isRunning(artId)).as("парсинг должен завершиться").isFalse();
     }
 
+    private double parsedCount(String result) {
+        return meterRegistry.get("parser.book.parsed").tag("result", result).counter().count();
+    }
+
+    private double savedCount() {
+        return meterRegistry.get("parser.reviews.saved").counter().count();
+    }
+
     @TestConfiguration
     static class StubConfig {
         @Bean
@@ -123,6 +157,9 @@ class ParseFlowIntegrationTest {
 
         @Override
         public SourceReviewPage fetchReviews(long artId, String cursor, int limit) {
+            if (artId == BROKEN_BOOK_ID) {
+                throw new IllegalStateException("ЛитРес недоступен");
+            }
             if (slow) {
                 try {
                     Thread.sleep(300);

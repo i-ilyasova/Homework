@@ -10,6 +10,7 @@ import ru.reviewparser.client.ReviewSourceClient;
 import ru.reviewparser.config.ParserProperties;
 import ru.reviewparser.dto.ParseResponse;
 import ru.reviewparser.logging.AsyncFileLogger;
+import ru.reviewparser.metrics.ParserMetrics;
 import ru.reviewparser.parser.LitresUrlParser;
 import ru.reviewparser.repository.ReviewRepository;
 import ru.reviewparser.storage.FileReviewStorage;
@@ -29,19 +30,22 @@ public class ParseService {
     private final FileReviewStorage fileStorage;
     private final AsyncFileLogger fileLogger;
     private final ParserProperties properties;
+    private final ParserMetrics metrics;
 
     public ParseService(ExecutorService parserExecutor,
                         ReviewSourceClient sourceClient,
                         ReviewRepository reviewRepository,
                         FileReviewStorage fileStorage,
                         AsyncFileLogger fileLogger,
-                        ParserProperties properties) {
+                        ParserProperties properties,
+                        ParserMetrics metrics) {
         this.parserExecutor = parserExecutor;
         this.sourceClient = sourceClient;
         this.reviewRepository = reviewRepository;
         this.fileStorage = fileStorage;
         this.fileLogger = fileLogger;
         this.properties = properties;
+        this.metrics = metrics;
     }
 
     /**
@@ -54,7 +58,7 @@ public class ParseService {
             return new ParseResponse(artId, "ALREADY_RUNNING");
         }
         BookParseJob job = new BookParseJob(artId, sourceClient, reviewRepository, fileStorage,
-                fileLogger, properties, () -> activeBooks.remove(artId));
+                fileLogger, properties, metrics, () -> activeBooks.remove(artId));
         try {
             parserExecutor.execute(job);
         } catch (RejectedExecutionException e) {
