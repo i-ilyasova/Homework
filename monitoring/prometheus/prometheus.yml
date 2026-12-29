@@ -7,6 +7,6 @@ scrape_configs:
   - job_name: review-parser
     metrics_path: /actuator/prometheus
     static_configs:
-      # приложение запущено на хосте, а Prometheus — в контейнере
-      # тег application приложение ставит само (management.metrics.tags)
+      # Приложение запущено на хосте, а Prometheus — в контейнере
+      # Тег application приложение ставит само (management.metrics.tags)
       - targets: ['host.docker.internal:8080']

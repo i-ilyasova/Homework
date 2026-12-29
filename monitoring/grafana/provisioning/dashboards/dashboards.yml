@@ -1,0 +1,10 @@
+# Дашборды подхватываются из папки monitoring/grafana/dashboards
+apiVersion: 1
+
+providers:
+  - name: review-parser
+    folder: ''
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
