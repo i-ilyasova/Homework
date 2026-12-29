@@ -1,6 +1,6 @@
 # Review Parser
 
-Многопоточный парсер отзывов о книгах с сайта ЛитРес (вариант 5). Сервис собирает текст отзыва, оценку, имя автора и дату, сохраняет их в H2 и в собственный файл и отдаёт через эндпоинт `/answer` с фильтрацией, сортировкой и пагинацией.
+Многопоточный парсер отзывов о книгах с сайта ЛитРес (вариант 5). Сервис собирает текст отзыва, оценку, имя автора и дату, сохраняет их в H2 и в собственный файл и отдаёт через эндпоинт `/answer` с фильтрацией, сортировкой и пагинацией. Рядом работает второй сервис, `review-stats`: он считает статистику оценок по книге.
 
 ## Требования
 
@@ -34,9 +34,15 @@ mvnw.cmd spring-boot:run
 - Отзывы в файле: `data/reviews.jsonl`
 - Лог потока-демона: `logs/parser.log`
 
-3. Запуск тестов:
+3. Сервис статистики (по желанию, в отдельном терминале):
+```bash
+./mvnw -f review-stats/pom.xml spring-boot:run
+```
+
+4. Запуск тестов:
 ```bash
 ./mvnw test
+./mvnw -f review-stats/pom.xml test
 ```
 
 ## API Эндпоинты
@@ -63,7 +69,7 @@ mvnw.cmd spring-boot:run
   Если эта книга уже парсится, вернётся `"status": "ALREADY_RUNNING"`.
 
 ### Результаты
-- `GET /answer` — Список отзывов из H2. Фильтрация и сортировка выполняются через `parallelStream`.
+- `GET /answer` — Список отзывов из H2. Фильтрация, сортировка и пагинация выполняются в SQL.
   - `artId` — ID книги;
   - `minRating`, `maxRating` — диапазон оценки от 1 до 5;
   - `author` — часть имени автора отзыва;
@@ -94,6 +100,13 @@ mvnw.cmd spring-boot:run
   ```
   При неверных параметрах возвращается `400` с описанием ошибки: `{"status": 400, "error": "..."}`.
 
+### Статистика
+- `GET /api/books/{artId}/ratings` — сколько отзывов книги с каждой оценкой (используется сервисом `review-stats`).
+- `GET http://localhost:8081/stats/{artId}` — средняя оценка и доля положительных отзывов (сервис `review-stats`):
+  ```json
+  {"artId": 129098, "reviews": 299, "rated": 256, "averageRating": 4.57421875, "positiveShare": 0.890625}
+  ```
+
 ### Служебные
 - `GET /h2-console` — Веб-консоль базы данных H2.
 - `GET /actuator/health` — состояние приложения и базы.
@@ -112,6 +125,7 @@ mvnw.cmd spring-boot:run
 docker compose up -d
 ```
 3. Откройте http://localhost:9090 — цель `review-parser` должна быть в состоянии `UP` (Status → Targets).
+4. Откройте Grafana: http://localhost:3000 — дашборд **Review Parser** с метриками парсинга, HTTP и JVM (для правки войти `admin` / `admin`).
 
 Метрики парсинга:
 
@@ -127,7 +141,29 @@ docker compose up -d
 - p95 времени парсинга: `histogram_quantile(0.95, sum by (le) (rate(parser_book_duration_seconds_bucket[5m])))`
 - ошибочные парсинги за 5 минут: `increase(parser_book_parsed_total{result="error"}[5m])`
 
-Остановить Prometheus: `docker compose down` (с флагом `-v` удалятся и накопленные данные).
+Остановить Prometheus, Grafana и Jaeger: `docker compose down` (с флагом `-v` удалятся и накопленные данные).
+
+## Трейсинг
+
+Каждый HTTP-запрос, этап парсинга и SQL-запрос записывается через **OpenTelemetry** и отправляется в **Jaeger** (запускается той же командой `docker compose up -d`).
+
+1. Запустите парсинг книги или запросите статистику.
+2. Откройте http://localhost:16686, выберите сервис `review-parser` или `review-stats` и нажмите Find Traces.
+
+Время этапов есть и в `logs/parser.log` вместе с traceId — его можно вставить в поиск Jaeger.
+
+## Нагрузочное тестирование и профилирование
+
+Для замеров есть профиль `perf`: планировщик выключен, а база заполняется 20 000 сгенерированными отзывами, поэтому результаты повторяемы и ЛитРес не получает лишних запросов.
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=perf
+```
+
+- `perf/run-jmeter.sh before 20 60` — нагрузочный тест `/answer` в JMeter (метка, пользователей, секунд) с HTML-отчётом;
+- `perf/diagnostics.sh before 40` — thread dump, гистограмма классов, heap dump и запись JFR;
+- `./mvnw test-compile exec:exec` — JMH-бенчмарки (for / Stream / parallelStream, структуры данных).
+
+Подробная инструкция, включая VisualVM: [docs/profiling.md](docs/profiling.md). Результаты замеров: [docs/performance-report.md](docs/performance-report.md). Деление на сервисы: [docs/architecture.md](docs/architecture.md). Презентация: [docs/presentation.pptx](docs/presentation.pptx).
 
 ## Разработка
 
@@ -135,12 +171,14 @@ docker compose up -d
 - **Java 17** и **Spring Boot 3.5** — веб-фреймворк (Spring MVC).
 - **Spring Data JPA** и **H2** — ORM и встроенная база данных.
 - **RestTemplate** — HTTP-запросы к API ЛитРес.
-- **java.util.concurrent** — пул потоков `ThreadPoolExecutor`, планировщик `ScheduledExecutorService`, `ForkJoinPool`, блокирующие очереди, `Semaphore`, `CountDownLatch`, `ReentrantReadWriteLock`.
+- **java.util.concurrent** — пул потоков `ThreadPoolExecutor`, планировщик `ScheduledExecutorService`, блокирующие очереди, `Semaphore`, `CountDownLatch`, `ReentrantReadWriteLock`.
 - **Jsoup** — очистка HTML в тексте отзывов.
 - **Spring Boot Actuator** и **Micrometer** — метрики приложения.
-- **Prometheus** (в Docker) — сбор и хранение метрик.
+- **Prometheus** и **Grafana** (в Docker) — сбор, хранение и графики метрик.
+- **OpenTelemetry** и **Jaeger** (в Docker) — трейсинг.
+- **JMeter**, **JMH**, **VisualVM**, **JFR** — нагрузочное тестирование, бенчмарки и профилирование.
 - **JUnit 5** и **MockMvc** — тесты.
 
 ## Цель проекта
 
-Код написан в образовательных целях (домашнее задание по многопоточности, вариант 5).
+Код написан в образовательных целях (домашнее задание по многопоточности, вариант 5, и задание по управлению производительностью).
