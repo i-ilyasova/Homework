@@ -24,6 +24,7 @@ public class ReviewWorker implements Runnable {
     private final BlockingQueue<SourceReview> input;
     private final Queue<ReviewEntity> output;
     private final CountDownLatch finished;
+    private long busyNanos;
 
     public ReviewWorker(long artId,
                         BlockingQueue<SourceReview> input,
@@ -43,22 +44,40 @@ public class ReviewWorker implements Runnable {
                 if (raw == POISON_PILL) {
                     return;
                 }
-                String text = ReviewTextCleaner.toPlainText(raw.htmlText());
-                if (text.isBlank()) {
-                    continue;
+                long start = System.nanoTime();
+                ReviewEntity review = toEntity(artId, raw);
+                busyNanos += System.nanoTime() - start;
+                if (review != null) {
+                    output.add(review);
                 }
-                output.add(new ReviewEntity(
-                        raw.externalId(),
-                        artId,
-                        raw.authorName(),
-                        raw.rating(),
-                        text,
-                        ReviewTextCleaner.parseDate(raw.createdAt())));
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
             finished.countDown();
         }
+    }
+
+    /** Чистое время разбора, без ожидания очереди. Читать после {@code countDown()}. */
+    long busyNanos() {
+        return busyNanos;
+    }
+
+    /**
+     * Разбор одного отзыва: очистка HTML и дата. Пустой отзыв — {@code null}.
+     * Вынесено отдельно, чтобы сравнивать способы обхода в JMH-бенчмарке.
+     */
+    static ReviewEntity toEntity(long artId, SourceReview raw) {
+        String text = ReviewTextCleaner.toPlainText(raw.htmlText());
+        if (text.isBlank()) {
+            return null;
+        }
+        return new ReviewEntity(
+                raw.externalId(),
+                artId,
+                raw.authorName(),
+                raw.rating(),
+                text,
+                ReviewTextCleaner.parseDate(raw.createdAt()));
     }
 }

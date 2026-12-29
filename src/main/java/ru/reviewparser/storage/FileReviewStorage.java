@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -41,6 +42,8 @@ public class FileReviewStorage {
     }
 
     public void appendAll(List<ReviewDto> reviews) {
+        // JSON готовим до блокировки: под замком остаётся только запись в файл
+        List<String> lines = reviews.stream().map(this::toJson).toList();
         lock.writeLock().lock();
         try {
             if (file.getParent() != null) {
@@ -48,8 +51,8 @@ public class FileReviewStorage {
             }
             try (BufferedWriter writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
-                for (ReviewDto review : reviews) {
-                    writer.write(objectMapper.writeValueAsString(review));
+                for (String line : lines) {
+                    writer.write(line);
                     writer.newLine();
                 }
             }
@@ -57,6 +60,14 @@ public class FileReviewStorage {
             throw new UncheckedIOException("Не удалось записать отзывы в файл " + file, e);
         } finally {
             lock.writeLock().unlock();
+        }
+    }
+
+    private String toJson(ReviewDto review) {
+        try {
+            return objectMapper.writeValueAsString(review);
+        } catch (JsonProcessingException e) {
+            throw new UncheckedIOException("Не удалось записать отзыв " + review.id() + " в JSON", e);
         }
     }
 

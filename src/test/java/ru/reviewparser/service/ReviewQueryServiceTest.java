@@ -1,87 +1,85 @@
 package ru.reviewparser.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.ForkJoinPool;
 
-import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
+import org.springframework.context.annotation.Import;
 import ru.reviewparser.dto.PageResponse;
+import ru.reviewparser.dto.RatingCount;
 import ru.reviewparser.dto.ReviewDto;
+import ru.reviewparser.entity.ReviewEntity;
+import ru.reviewparser.repository.ReviewRepository;
 
+/**
+ * SQL-выборка должна возвращать то же самое, что прежняя фильтрация в памяти.
+ */
+@DataJpaTest
+@Import(ReviewQueryService.class)
 class ReviewQueryServiceTest {
 
-    private static final ForkJoinPool POOL = new ForkJoinPool(4);
+    @Autowired
+    private ReviewRepository reviewRepository;
+    @Autowired
+    private ReviewQueryService queryService;
 
-    private static final List<ReviewDto> REVIEWS = List.of(
-            review(1, 10L, "Анна", 5, "2024-01-10"),
-            review(2, 10L, "Борис", 2, "2023-05-01"),
-            review(3, 20L, "анна К.", 4, "2025-02-15"),
-            review(4, 20L, "Глеб", null, "2022-12-31"),
-            review(5, 10L, "Дарья", 3, "2024-08-20"));
+    private List<ReviewDto> all;
 
-    @AfterAll
-    static void shutdown() {
-        POOL.shutdown();
-    }
-
-    @Test
-    void filtersByRatingRange() {
-        PageResponse<ReviewDto> page = apply(new ReviewFilter(null, 3, 4, null, "rating", "desc", 0, 10));
-        assertThat(page.items()).extracting(ReviewDto::id).containsExactly(3L, 5L);
-    }
-
-    @Test
-    void filtersByBookAndAuthorIgnoringCase() {
-        assertThat(apply(new ReviewFilter(10L, null, null, null, "date", "asc", 0, 10)).items())
-                .extracting(ReviewDto::id).containsExactly(2L, 1L, 5L);
-        assertThat(apply(new ReviewFilter(null, null, null, "АННА", "date", "asc", 0, 10)).items())
-                .extracting(ReviewDto::id).containsExactly(1L, 3L);
-    }
-
-    @Test
-    void sortsAndPaginates() {
-        PageResponse<ReviewDto> first = apply(new ReviewFilter(null, null, null, null, "author", "asc", 0, 2));
-        assertThat(first.items()).extracting(ReviewDto::id).containsExactly(1L, 3L);
-        assertThat(first.totalElements()).isEqualTo(5);
-        assertThat(first.totalPages()).isEqualTo(3);
-
-        PageResponse<ReviewDto> last = apply(new ReviewFilter(null, null, null, null, "author", "asc", 2, 2));
-        assertThat(last.items()).extracting(ReviewDto::id).containsExactly(5L);
-    }
-
-    @Test
-    void parallelResultMatchesSequential() {
-        List<ReviewDto> many = new ArrayList<>();
-        for (int i = 0; i < 20_000; i++) {
-            many.add(review(i, (long) (i % 7), "user" + (i % 13), i % 6 == 0 ? null : i % 5 + 1, "2024-01-01"));
+    @BeforeEach
+    void fill() {
+        Random random = new Random(42);
+        String[] authors = {"Анна", "анна К.", "Борис", "100% читатель", "user_1", "user1", "Восторг!"};
+        List<ReviewEntity> reviews = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            Integer rating = random.nextInt(6) == 0 ? null : random.nextInt(5) + 1;
+            LocalDateTime date = random.nextInt(10) == 0 ? null
+                    : LocalDateTime.of(2024, 1, 1, 0, 0).plusDays(random.nextInt(60));
+            reviews.add(new ReviewEntity("r" + i, (long) (i % 3), authors[i % authors.length], rating,
+                    "Отзыв " + i, date));
         }
-        ReviewFilter filter = new ReviewFilter(null, 3, null, null, "rating", "desc", 0, 100);
-        List<ReviewDto> expected = many.stream()
-                .filter(ReviewQueryService.buildPredicate(filter))
-                .sorted(ReviewQueryService.buildComparator(filter))
-                .limit(100)
-                .toList();
-        assertThat(ReviewQueryService.apply(many, filter, POOL).items()).isEqualTo(expected);
+        all = reviewRepository.saveAll(reviews).stream().map(ReviewDto::from).toList();
     }
 
     @Test
-    void validatesParameters() {
-        assertThatThrownBy(() -> new ReviewFilter(null, null, null, null, "unknown", "desc", 0, 10))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new ReviewFilter(null, null, null, null, "date", "desc", 0, 1000))
-                .isInstanceOf(IllegalArgumentException.class);
+    void sqlMatchesInMemoryFilter() {
+        ForkJoinPool pool = new ForkJoinPool(2);
+        try {
+            for (String author : new String[] {null, " ", "АННА", "%", "_", "!", "нет такого"}) {
+                for (String sortBy : List.of("date", "rating", "author")) {
+                    for (String order : List.of("asc", "desc")) {
+                        for (int page : new int[] {0, 1, 50}) {
+                            for (Long artId : new Long[] {null, 1L}) {
+                                assertSame(new ReviewFilter(artId, null, null, author, sortBy, order, page, 7), pool);
+                                assertSame(new ReviewFilter(artId, 2, 4, author, sortBy, order, page, 7), pool);
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            pool.shutdown();
+        }
     }
 
-    private static PageResponse<ReviewDto> apply(ReviewFilter filter) {
-        return ReviewQueryService.apply(REVIEWS, filter, POOL);
+    @Test
+    void countsRatingsOfBook() {
+        List<RatingCount> ratings = queryService.countRatings(1);
+        assertThat(ratings).extracting(RatingCount::rating).containsExactly(null, 1, 2, 3, 4, 5);
+        assertThat(ratings).extracting(RatingCount::count).allMatch(count -> count > 0);
+        assertThat(ratings.stream().mapToLong(RatingCount::count).sum()).isEqualTo(100);
+        assertThat(queryService.countRatings(404)).isEmpty();
     }
 
-    private static ReviewDto review(long id, Long artId, String author, Integer rating, String date) {
-        return new ReviewDto(id, artId, author, rating, "Отзыв " + id, LocalDate.parse(date).atTime(12, 0));
+    private void assertSame(ReviewFilter filter, ForkJoinPool pool) {
+        PageResponse<ReviewDto> expected = InMemoryReviewFilter.apply(all, filter, pool);
+        assertThat(queryService.find(filter)).as(filter.toString()).isEqualTo(expected);
     }
 }

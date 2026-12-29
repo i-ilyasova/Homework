@@ -1,0 +1,14 @@
+# Профиль для нагрузочного тестирования и профилирования:
+# ./mvnw spring-boot:run -Dspring-boot.run.profiles=perf
+parser:
+  # Вместо парсинга ЛитРес база заполняется сгенерированными отзывами
+  scheduler-enabled: false
+  demo-reviews: 20000
+
+# Трейсинг выключен, чтобы замеры «до» и «после» отличались только оптимизацией
+management:
+  tracing:
+    enabled: false
+jdbc:
+  datasource-proxy:
+    enabled: false

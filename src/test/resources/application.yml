@@ -6,3 +6,9 @@ parser:
   max-pages: 10
   scheduler-enabled: false
   seed-urls: []
+
+management:
+  otlp:
+    tracing:
+      export:
+        enabled: false

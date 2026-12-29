@@ -13,6 +13,12 @@ spring:
     hibernate:
       ddl-auto: update
     open-in-view: false
+    properties:
+      hibernate:
+        # INSERT отправляются в базу пачками по 50, а не по одному
+        jdbc:
+          batch_size: 50
+        order_inserts: true
   h2:
     console:
       enabled: true
@@ -32,11 +38,11 @@ management:
     java:
       enabled: true
   metrics:
-    # тег application есть у каждой метрики — по нему фильтруем в Prometheus и Grafana
+    # Тег application есть у каждой метрики — по нему фильтруем в Prometheus и Grafana
     tags:
       application: ${spring.application.name}
     distribution:
-      # гистограммы нужны, чтобы считать p95/p99 через histogram_quantile в Prometheus
+      # Гистограммы нужны, чтобы считать p95/p99 через histogram_quantile в Prometheus
       percentiles-histogram:
         parser.book.duration: true
         http.server.requests: true
@@ -44,6 +50,17 @@ management:
         parser.book.duration: 100ms
       maximum-expected-value:
         parser.book.duration: 2m
+  tracing:
+    # Записывается каждый запрос; в проде обычно оставляют 1–10 %
+    sampling:
+      probability: 1.0
+  otlp:
+    tracing:
+      endpoint: http://localhost:4318/v1/traces
+
+# В трейс попадают только сами SQL-запросы, без получения соединений и чтения строк
+jdbc:
+  includes: query
 
 info:
   app:
@@ -62,8 +79,6 @@ parser:
   # Сколько одновременных HTTP-запросов к ЛитРес разрешено (Semaphore)
   max-concurrent-requests: 2
   request-delay-ms: 150
-  # Фильтрация через parallelStream выполняется в собственном ForkJoinPool
-  filter-parallelism: 4
   storage-file: data/reviews.jsonl
   log-file: logs/parser.log
   scheduler-enabled: true

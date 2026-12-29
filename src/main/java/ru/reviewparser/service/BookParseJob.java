@@ -1,16 +1,15 @@
 package ru.reviewparser.service;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Queue;
-import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
+import io.micrometer.context.ContextSnapshotFactory;
 import io.micrometer.core.instrument.Timer;
 import ru.reviewparser.client.ReviewSourceClient;
 import ru.reviewparser.client.SourceReview;
@@ -20,7 +19,8 @@ import ru.reviewparser.dto.ReviewDto;
 import ru.reviewparser.entity.ReviewEntity;
 import ru.reviewparser.logging.AsyncFileLogger;
 import ru.reviewparser.metrics.ParserMetrics;
-import ru.reviewparser.repository.ReviewRepository;
+import ru.reviewparser.metrics.ParserStages;
+import ru.reviewparser.metrics.ParserStages.Stage;
 import ru.reviewparser.storage.FileReviewStorage;
 
 /**
@@ -36,39 +36,47 @@ import ru.reviewparser.storage.FileReviewStorage;
  *   latch.await() ◄──────────────────────────────────┘
  *   сохранить в H2 + файл
  * </pre>
- * Время парсинга и его результат (успех / ошибка / прерывание) уходят в {@link ParserMetrics}.
+ * Время парсинга и его результат (успех / ошибка / прерывание) уходят в {@link ParserMetrics},
+ * время каждого этапа — в {@link ParserStages}.
  */
 public class BookParseJob implements Runnable {
 
     private final long artId;
     private final ReviewSourceClient sourceClient;
-    private final ReviewRepository reviewRepository;
+    private final ReviewSaveService saveService;
     private final FileReviewStorage fileStorage;
     private final AsyncFileLogger fileLogger;
     private final ParserProperties properties;
     private final ParserMetrics metrics;
+    private final ParserStages stages;
     private final Runnable onFinish;
 
     public BookParseJob(long artId,
                         ReviewSourceClient sourceClient,
-                        ReviewRepository reviewRepository,
+                        ReviewSaveService saveService,
                         FileReviewStorage fileStorage,
                         AsyncFileLogger fileLogger,
                         ParserProperties properties,
                         ParserMetrics metrics,
+                        ParserStages stages,
                         Runnable onFinish) {
         this.artId = artId;
         this.sourceClient = sourceClient;
-        this.reviewRepository = reviewRepository;
+        this.saveService = saveService;
         this.fileStorage = fileStorage;
         this.fileLogger = fileLogger;
         this.properties = properties;
         this.metrics = metrics;
+        this.stages = stages;
         this.onFinish = onFinish;
     }
 
     @Override
     public void run() {
+        stages.measure(Stage.BOOK, artId, this::parseBook);
+    }
+
+    private void parseBook() {
         fileLogger.info("Старт парсинга книги " + artId);
         Timer.Sample timer = metrics.startParsing();
         ParserMetrics.Result result = ParserMetrics.Result.ERROR;
@@ -77,11 +85,16 @@ public class BookParseJob implements Runnable {
         Queue<ReviewEntity> parsed = new ConcurrentLinkedQueue<>();
         CountDownLatch workersDone = new CountDownLatch(workersCount);
         List<Thread> workers = new ArrayList<>();
+        List<ReviewWorker> reviewWorkers = new ArrayList<>();
 
         try {
             for (int i = 1; i <= workersCount; i++) {
+                ReviewWorker reviewWorker = new ReviewWorker(artId, rawQueue, parsed, workersDone);
+                reviewWorkers.add(reviewWorker);
+                Runnable task = () -> stages.measure(Stage.PARSE, artId, reviewWorker);
+                // контекст трейса хранится в ThreadLocal, новому потоку его нужно передать явно
                 Thread worker = new Thread(
-                        new ReviewWorker(artId, rawQueue, parsed, workersDone),
+                        ContextSnapshotFactory.builder().build().captureAll().wrap(task),
                         "review-worker-" + artId + "-" + i);
                 workers.add(worker);
                 worker.start();
@@ -95,11 +108,14 @@ public class BookParseJob implements Runnable {
                 throw new IllegalStateException("Воркеры не успели обработать отзывы");
             }
 
-            List<ReviewDto> saved = saveNew(parsed);
+            // этап parse включает ожидание страниц, поэтому чистое время разбора считаем отдельно
+            long parseNanos = reviewWorkers.stream().mapToLong(ReviewWorker::busyNanos).sum();
+            List<ReviewDto> saved = stages.measure(Stage.SAVE_DB, artId, () -> saveService.saveNew(artId, parsed));
             metrics.reviewsSaved(saved.size());
-            fileStorage.appendAll(saved);
+            stages.measure(Stage.SAVE_FILE, artId, () -> fileStorage.appendAll(saved));
             fileLogger.info("Книга " + artId + ": страниц " + pages + ", разобрано " + parsed.size()
-                    + ", новых сохранено " + saved.size());
+                    + ", новых сохранено " + saved.size()
+                    + ", чистое время разбора " + TimeUnit.NANOSECONDS.toMillis(parseNanos) + " мс");
             result = ParserMetrics.Result.SUCCESS;
         } catch (InterruptedException e) {
             result = ParserMetrics.Result.INTERRUPTED;
@@ -123,7 +139,9 @@ public class BookParseJob implements Runnable {
         String cursor = null;
         int pages = 0;
         while (pages < properties.maxPages()) {
-            SourceReviewPage page = sourceClient.fetchReviews(artId, cursor, properties.pageSize());
+            String after = cursor;
+            SourceReviewPage page = stages.measure(Stage.FETCH, artId,
+                    () -> sourceClient.fetchReviews(artId, after, properties.pageSize()));
             pages++;
             for (SourceReview review : page.reviews()) {
                 rawQueue.put(review);
@@ -134,16 +152,5 @@ public class BookParseJob implements Runnable {
             cursor = page.nextCursor();
         }
         return pages;
-    }
-
-    /** Сохраняет в H2 только отзывы, которых там ещё нет (при повторном парсинге). */
-    private List<ReviewDto> saveNew(Queue<ReviewEntity> parsed) {
-        Set<String> known = new HashSet<>(reviewRepository.findExternalIdsByArtId(artId));
-        List<ReviewEntity> fresh = parsed.stream()
-                .filter(review -> known.add(review.getExternalId()))
-                .toList();
-        return reviewRepository.saveAll(fresh).stream()
-                .map(ReviewDto::from)
-                .toList();
     }
 }

@@ -13,6 +13,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import ru.reviewparser.config.ParserProperties;
@@ -59,8 +60,11 @@ public class AsyncFileLogger {
     }
 
     private void write(String level, String message) {
+        // traceId кладёт в MDC OpenTelemetry — по нему трейс находится в Jaeger
+        String traceId = MDC.get("traceId");
         queue.add(TIME.format(LocalDateTime.now())
                 + " [" + Thread.currentThread().getName() + "] "
+                + (traceId == null ? "" : "[" + traceId + "] ")
                 + level + " " + message);
     }
 

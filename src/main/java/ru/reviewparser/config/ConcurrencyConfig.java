@@ -2,7 +2,6 @@ package ru.reviewparser.config;
 
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -37,14 +36,5 @@ public class ConcurrencyConfig {
     @Bean(destroyMethod = "shutdownNow")
     public ScheduledExecutorService scheduledExecutor() {
         return new ScheduledThreadPoolExecutor(1, new NamedThreadFactory("scheduler", true));
-    }
-
-    /**
-     * Отдельный ForkJoinPool для parallelStream при фильтрации,
-     * чтобы не занимать общий ForkJoinPool.commonPool().
-     */
-    @Bean(destroyMethod = "shutdownNow")
-    public ForkJoinPool filterPool(ParserProperties properties) {
-        return new ForkJoinPool(properties.filterParallelism());
     }
 }

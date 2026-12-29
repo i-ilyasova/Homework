@@ -1,93 +1,83 @@
 package ru.reviewparser.service;
 
-import java.util.Comparator;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ForkJoinPool;
-import java.util.function.Predicate;
 
+import jakarta.persistence.criteria.Predicate;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import ru.reviewparser.dto.PageResponse;
+import ru.reviewparser.dto.RatingCount;
 import ru.reviewparser.dto.ReviewDto;
+import ru.reviewparser.entity.ReviewEntity;
 import ru.reviewparser.repository.ReviewRepository;
 
 /**
- * Выборка отзывов из H2 с фильтрацией и сортировкой через parallelStream.
- * <p>
- * parallelStream запускается внутри собственного {@link ForkJoinPool}
- * (задача, отправленная в пул, выполняет параллельный стрим на его потоках).
+ * Выборка отзывов из H2. Фильтрация, сортировка и пагинация выполняются в SQL,
+ * поэтому из базы читается только одна страница, а не вся таблица.
  */
 @Service
 public class ReviewQueryService {
 
+    private static final char ESCAPE = '!';
+
     private final ReviewRepository reviewRepository;
-    private final ForkJoinPool filterPool;
 
-    public ReviewQueryService(ReviewRepository reviewRepository, ForkJoinPool filterPool) {
+    public ReviewQueryService(ReviewRepository reviewRepository) {
         this.reviewRepository = reviewRepository;
-        this.filterPool = filterPool;
     }
 
+    @Transactional(readOnly = true)
     public PageResponse<ReviewDto> find(ReviewFilter filter) {
-        List<ReviewDto> all = reviewRepository.findAll().stream()
-                .map(ReviewDto::from)
-                .toList();
-        return apply(all, filter, filterPool);
+        Page<ReviewEntity> page = reviewRepository.findAll(buildSpecification(filter),
+                PageRequest.of(filter.page(), filter.size(), buildSort(filter)));
+        return new PageResponse<>(page.getContent().stream().map(ReviewDto::from).toList(),
+                filter.page(), filter.size(), page.getTotalElements(), page.getTotalPages());
     }
 
-    /**
-     * Фильтрация, сортировка и пагинация — отдельно от БД, чтобы удобно тестировать.
-     */
-    public static PageResponse<ReviewDto> apply(List<ReviewDto> reviews, ReviewFilter filter, ForkJoinPool pool) {
-        List<ReviewDto> sorted;
-        try {
-            sorted = pool.submit(() -> reviews.parallelStream()
-                    .filter(buildPredicate(filter))
-                    .sorted(buildComparator(filter))
-                    .toList()).get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Фильтрация прервана", e);
-        } catch (ExecutionException e) {
-            throw new IllegalStateException("Ошибка фильтрации", e.getCause());
-        }
-
-        int total = sorted.size();
-        int from = Math.min(filter.page() * filter.size(), total);
-        int to = Math.min(from + filter.size(), total);
-        int totalPages = (total + filter.size() - 1) / filter.size();
-        return new PageResponse<>(sorted.subList(from, to), filter.page(), filter.size(), total, totalPages);
+    @Transactional(readOnly = true)
+    public List<RatingCount> countRatings(long artId) {
+        return reviewRepository.countRatings(artId);
     }
 
-    static Predicate<ReviewDto> buildPredicate(ReviewFilter filter) {
-        Predicate<ReviewDto> predicate = review -> true;
-        if (filter.artId() != null) {
-            predicate = predicate.and(r -> r.artId() == filter.artId());
-        }
-        if (filter.minRating() != null) {
-            predicate = predicate.and(r -> r.rating() != null && r.rating() >= filter.minRating());
-        }
-        if (filter.maxRating() != null) {
-            predicate = predicate.and(r -> r.rating() != null && r.rating() <= filter.maxRating());
-        }
-        if (filter.author() != null && !filter.author().isBlank()) {
-            String author = filter.author().toLowerCase(Locale.ROOT);
-            predicate = predicate.and(r -> r.author() != null && r.author().toLowerCase(Locale.ROOT).contains(author));
-        }
-        return predicate;
-    }
-
-    static Comparator<ReviewDto> buildComparator(ReviewFilter filter) {
-        Comparator<ReviewDto> comparator = switch (filter.sortBy()) {
-            case "rating" -> Comparator.comparing(ReviewDto::rating, Comparator.nullsFirst(Comparator.naturalOrder()));
-            case "author" -> Comparator.comparing(r -> r.author() == null ? "" : r.author().toLowerCase(Locale.ROOT));
-            default -> Comparator.comparing(ReviewDto::publishedAt, Comparator.nullsFirst(Comparator.naturalOrder()));
+    private static Specification<ReviewEntity> buildSpecification(ReviewFilter filter) {
+        return (review, query, cb) -> {
+            List<Predicate> conditions = new ArrayList<>();
+            if (filter.artId() != null) {
+                conditions.add(cb.equal(review.get("artId"), filter.artId()));
+            }
+            if (filter.minRating() != null) {
+                conditions.add(cb.greaterThanOrEqualTo(review.get("rating"), filter.minRating()));
+            }
+            if (filter.maxRating() != null) {
+                conditions.add(cb.lessThanOrEqualTo(review.get("rating"), filter.maxRating()));
+            }
+            if (filter.author() != null && !filter.author().isBlank()) {
+                conditions.add(cb.like(cb.lower(review.get("authorName")),
+                        "%" + escape(filter.author().toLowerCase(Locale.ROOT)) + "%", ESCAPE));
+            }
+            return cb.and(conditions.toArray(Predicate[]::new));
         };
-        if ("desc".equals(filter.order())) {
-            comparator = comparator.reversed();
-        }
-        // стабильный порядок при равных значениях
-        return comparator.thenComparing(ReviewDto::id);
+    }
+
+    private static Sort buildSort(ReviewFilter filter) {
+        Sort.Order order = switch (filter.sortBy()) {
+            case "rating" -> Sort.Order.by("rating");
+            case "author" -> Sort.Order.by("authorName").ignoreCase();
+            default -> Sort.Order.by("publishedAt");
+        };
+        Sort.Direction direction = Sort.Direction.fromString(filter.order());
+        // id — стабильный порядок при равных значениях; направление то же, чтобы сортировал индекс
+        return Sort.by(order.with(direction), Sort.Order.by("id").with(direction));
+    }
+
+    /** Символы % и _ в имени автора ищутся как обычный текст, а не как шаблон LIKE. */
+    private static String escape(String text) {
+        return text.replace("!", "!!").replace("%", "!%").replace("_", "!_");
     }
 }
